@@ -42,7 +42,21 @@ ATTRS = ["segment_id", "spot", "solar_elevation", "gnd_ph_count", "ph_count", "h
 
 def fetch(aoi, t0, t1, attributes=False, passes=1):
     from sliderule import icesat2, sliderule
-    sliderule.init(verbose=False)
+    if not os.environ.get("SLIDERULE_GITHUB_TOKEN"):
+        # the public cluster rejects anonymous requests since late 2026 (server v5.9: "Invalid access token")
+        print("note: SLIDERULE_GITHUB_TOKEN is not set; SlideRule's public cluster may refuse anonymous requests", file=sys.stderr)
+    # sliderule.init only logs in for private clusters: with a GitHub token in SLIDERULE_GITHUB_TOKEN, log in to the public one first
+    if os.environ.get("SLIDERULE_GITHUB_TOKEN"):
+        s = sliderule.create_session(verbose=False)
+        s.authenticate()
+        if not s.ps_access_token:
+            sys.exit("SlideRule login with SLIDERULE_GITHUB_TOKEN failed")
+        setattr(sys.modules["sliderule.sliderule"], "slideruleSession", s)   # the module global the client reads ("from sliderule import sliderule" gives the package)
+        if not sliderule.check_version(session=s):
+            sys.exit("SlideRule initialisation failed")
+        s.throw_exceptions = True     # as rethrow=True below: a server error raises
+    elif not sliderule.init(verbose=False, rethrow=True):        # rethrow: a server error raises instead of returning no segments
+        sys.exit("SlideRule initialisation failed")
     x0, y0, x1, y1 = aoi.bounds
     frames, failed = [], 0
     for x in np.arange(x0, x1, TILE_DEG):
@@ -103,6 +117,7 @@ def main():
     ap.add_argument("--from-attrs", action="store_true", help="write <name>_ph10.gpkg (10-photon cut) from <name>_attrs.gpkg")
     ap.add_argument("--merge", nargs="+", type=Path, help="join these _attrs files (same KHG) into <name>_attrs.gpkg, no fetch")
     ap.add_argument("--attributes", action="store_true", help="keep every segment with its quality columns, in <name>_attrs.gpkg")
+    ap.add_argument("--allow-incomplete", action="store_true", help="write the points even when tiles failed (default: stop, write nothing)")
     a = ap.parse_args()
     data = Path(a.data or os.environ.get("REPEAT_DATA") or Path(__file__).resolve().parents[3] / "_data")
     b = gpd.read_file(data / BOUNDARY[0], layer=BOUNDARY[1])
@@ -134,6 +149,9 @@ def main():
         print(f"wrote {dest}: {len(g)} points from {', '.join(f'{f.name} ({len(p_)})' for f, p_ in zip(a.merge, parts))}")
         return
     g, failed = fetch(aoi, a.t0, a.t1, a.attributes, a.passes)
+    if failed and not a.allow_incomplete:                # a server error is not "no points": keep no file, so the step reruns
+        sys.exit(f"{failed} tile(s) failed (SlideRule unreachable or overloaded); nothing written to {dest}. Run again later, "
+                 "or pass --allow-incomplete")
     g.to_file(dest, driver="GPKG")
     print(f"wrote {dest}: {len(g)} points{' (incomplete)' if failed else ''}")
 
