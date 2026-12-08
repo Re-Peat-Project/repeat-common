@@ -10,6 +10,9 @@ the period is fetched in 5-day windows, one request at a time with a pause. Raw 
 `fetched`. This is the same MODIS Collection 6.1 NRT stream as the NASA FIRMS web map; the KLH 2026 file
 (_data_hotspot_Januari_September_2026.gpkg) is a curated MODIS extract and is compared with it by
 repeat_prioritisation.investigations.hotspot_splice.
+
+Use --extend with an existing layer and a recent --start to retain earlier detections beyond the API's retention window.
+Use --output to stage the combined layer for comparison before replacing the input.
 """
 import argparse
 import io
@@ -48,6 +51,8 @@ def main(argv=None):
     ap.add_argument("--product", default="MODIS_NRT")
     ap.add_argument("--start", default=f"{date.today().year}-01-01")
     ap.add_argument("--end", default=date.today().isoformat())
+    ap.add_argument("--extend", type=Path, help="retain detections before --start from an existing GeoPackage")
+    ap.add_argument("--output", type=Path, help="write the combined GeoPackage to this path")
     a = ap.parse_args(argv)
     key = os.environ.get("FIRMS_MAP_KEY")
     if not key:
@@ -56,26 +61,43 @@ def main(argv=None):
     raw = data / "raw" / "firms_nrt"
     raw.mkdir(parents=True, exist_ok=True)
     start, end = date.fromisoformat(a.start), date.fromisoformat(a.end)
+    if end < start or start.year != end.year:
+        ap.error("the start and end must be ordered and in the same year")
+    prior = None
+    if a.extend:
+        prior = pd.DataFrame(gpd.read_file(a.extend, layer="hotspots", ignore_geometry=True))
+        previous_last = pd.to_datetime(prior["acq_date"]).max().date()
+        if previous_last.year != start.year or start > previous_last + timedelta(days=1):
+            ap.error("--start must overlap or follow the last day of the existing layer")
     frames, day = [], start
     while day <= end:
         n = min(WINDOW, (end - day).days + 1)
         f = raw / f"{a.product}_{day.isoformat()}_{n}d.csv"
         closed = day + timedelta(days=n) <= date.today()
         if not (f.exists() and closed):
-            f.write_text(fetch(URL.format(key=key, product=a.product, bbox=BBOX, days=n, day=day.isoformat())), encoding="utf-8")
+            txt = fetch(URL.format(key=key, product=a.product, bbox=BBOX, days=n, day=day.isoformat()))
+            if not txt.startswith("latitude,"):
+                raise SystemExit(f"{f.name}: FIRMS did not return a CSV")
+            f.write_text(txt, encoding="utf-8")
             time.sleep(PAUSE_S)
         txt = f.read_text(encoding="utf-8")
         if txt.startswith("latitude"):
             frames.append(pd.read_csv(io.StringIO(txt)))
         else:
-            raise SystemExit(f"{f.name}: unexpected response: {txt[:120]!r}")
+            raise SystemExit(f"{f.name}: cached file is not a FIRMS CSV")
         day += timedelta(days=n)
     df = pd.concat(frames, ignore_index=True).drop_duplicates()
+    df = df.loc[df["acq_date"].between(a.start, a.end)].copy()
     t = df["acq_time"].astype(int).astype(str).str.zfill(4)
     df["acq_datetime"] = pd.to_datetime(df["acq_date"] + " " + t.str[:2] + ":" + t.str[2:], utc=True)
     df["fetched"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    if prior is not None:
+        if df.empty or df["acq_date"].max() < previous_last.isoformat():
+            raise SystemExit("FIRMS returned no usable extension of the existing layer")
+        prior["acq_date"] = pd.to_datetime(prior["acq_date"]).dt.strftime("%Y-%m-%d")
+        df = pd.concat([prior.loc[prior["acq_date"] < a.start], df], ignore_index=True)
     gdf = gpd.GeoDataFrame(df, geometry=gpd.points_from_xy(df.longitude, df.latitude), crs=4326)
-    out = data / f"hotspot_{a.product.lower()}_{start.year}.gpkg"
+    out = a.output or data / f"hotspot_{a.product.lower()}_{start.year}.gpkg"
     gdf.to_file(out, layer="hotspots", driver="GPKG")
     print(f"{out}: {len(gdf)} detections, {df.acq_date.min()} to {df.acq_date.max()}")
 

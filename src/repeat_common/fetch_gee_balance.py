@@ -276,6 +276,10 @@ def main(argv=None):
     ap.add_argument("--cache")
     ap.add_argument("--project")
     ap.add_argument("--workers", type=int, default=4, help="years fetched at the same time")
+    ap.add_argument("--source", choices=["gee", "open"], default="gee",
+                    help="open: the open archives instead of Earth Engine (repeat_common.fetch_open_balance; same files)")
+    ap.add_argument("--chirps-sources", default="iri,chc",
+                    help="--source open: CHIRPS servers to try in order, comma-separated (iri, chc); one name turns the fallback off")
     a = ap.parse_args(argv)
     from . import gee
     if a.khg:
@@ -305,6 +309,8 @@ def main(argv=None):
     if complete(out, products, a.step, start, end, key, units, not a.no_landcover, a.id_field):
         print(f"{out}: inputs complete for these units ({key}), products and period; nothing fetched")
         return
+    if a.source == "open":
+        return main_open(a, units, out, cache, key, start, end, products)
     ee = gee.init(a.project or os.environ.get("EE_PROJECT"))
     fc = _units_fc(ee, units, a.id_field)
     out.mkdir(parents=True, exist_ok=True)
@@ -322,6 +328,36 @@ def main(argv=None):
         f = out / "units_landcover.csv"
         landcover(ee, fc, 2 * a.workers).to_csv(f, index=False, float_format="%.5f")
         print(f"wrote {f}")
+
+
+def main_open(a, units, out: Path, cache: Path, key: str, start: date, end: date, products: list):
+    """--source open: the same files from the open archives (repeat_common.fetch_open_balance), cached next to the Earth
+    Engine cache in <cache>_open."""
+    from . import fetch_open_balance as O
+    if isinstance(units, str):
+        raise SystemExit("--source open needs a polygon file for the units, not an Earth Engine table")
+    units = units.rename(columns={a.id_field: "unit_id"}) if a.id_field != "unit_id" else units
+    srcs = [x for x in getattr(a, "chirps_sources", "iri,chc").split(",") if x]
+    if not srcs or set(srcs) - set(O.CHIRPS_SOURCE_NAMES):
+        raise SystemExit(f"--chirps-sources: choose from {','.join(O.CHIRPS_SOURCE_NAMES)}, got {srcs}")
+    O.CHIRPS_SOURCES[:] = srcs
+    cache = cache.with_name(cache.name + "_open")
+    out.mkdir(parents=True, exist_ok=True)
+    workers = max(a.workers, 8)
+    for name in products:
+        d = O.fetch(units, name, start, end, a.step, cache, 2 * workers, key)
+        f = out / f"balance_{name}_{a.step}.csv"
+        d.to_csv(f, index=False, float_format="%.3f")
+        chunks = sorted(cache.glob(f"{name}_{a.step}_*_{start}_{end}_{key}.csv"))
+        meta = {**PRODUCTS[name], "product": name, "step": a.step, "start": str(start), "end": str(end), "units": str(a.units or a.khg),
+                "units_key": key, "dem": a.dem, "source": "open", "source_url": O.SOURCES[name], **({"chirps_sources": srcs} if name == "chirps" else {}), "written": str(date.today()),
+                "fetched": {c.name: date.fromtimestamp(c.stat().st_mtime).isoformat() for c in chunks}}
+        f.with_suffix(".json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        print(f"wrote {f} ({d.unit_id.nunique()} units, {d.start.nunique()} periods, open archives)")
+    if not a.no_landcover:
+        f = out / "units_landcover.csv"
+        O.landcover(units, workers).to_csv(f, index=False, float_format="%.5f")
+        print(f"wrote {f} (WorldCover v200 from the open bucket)")
 
 
 if __name__ == "__main__":
